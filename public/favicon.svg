@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="sgBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1A1A20"/>
+      <stop offset="55%" stop-color="#111113"/>
+      <stop offset="100%" stop-color="#0B0B0D"/>
+    </linearGradient>
+    <radialGradient id="sgGlow" cx="50%" cy="45%" r="55%">
+      <stop offset="0%" stop-color="#FACC15" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#F59E0B" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#111113" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sgGold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFE047"/>
+      <stop offset="48%" stop-color="#FACC15"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <filter id="sgShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#FACC15" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- Rich dark rounded-square emblem base -->
+  <rect width="512" height="512" rx="116" fill="url(#sgBg)"/>
+  <rect width="512" height="512" rx="116" fill="url(#sgGlow)"/>
+  <rect x="10" y="10" width="492" height="492" rx="106" fill="none" stroke="url(#sgGold)" stroke-opacity="0.34" stroke-width="5"/>
+
+  <!-- Sonic vinyl grooves -->
+  <circle cx="256" cy="256" r="186" fill="none" stroke="#FACC15" stroke-opacity="0.16" stroke-width="4"/>
+  <circle cx="256" cy="256" r="154" fill="none" stroke="#FACC15" stroke-opacity="0.11" stroke-width="3" stroke-dasharray="90 36"/>
+  <path d="M 104 256 A 152 152 0 0 1 256 104" fill="none" stroke="url(#sgGold)" stroke-opacity="0.45" stroke-width="6" stroke-linecap="round"/>
+  <path d="M 408 256 A 152 152 0 0 1 256 408" fill="none" stroke="url(#sgGold)" stroke-opacity="0.45" stroke-width="6" stroke-linecap="round"/>
+
+  <!-- Geometric stylized "S" soundwave emblem -->
+  <g filter="url(#sgShadow)">
+    <path
+      d="M 326 168 C 326 138 294 126 256 126 C 210 126 178 150 178 186 C 178 224 214 238 258 250 C 304 262 340 278 340 322 C 340 362 304 388 252 388 C 208 388 176 370 170 340"
+      fill="none"
+      stroke="url(#sgGold)"
+      stroke-width="46"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <!-- Soundwave pulse accents flanking the S spine -->
+    <rect x="92" y="218" width="22" height="76" rx="11" fill="url(#sgGold)" fill-opacity="0.88"/>
+    <rect x="128" y="186" width="22" height="140" rx="11" fill="url(#sgGold)" fill-opacity="0.52"/>
+    <rect x="362" y="186" width="22" height="140" rx="11" fill="url(#sgGold)" fill-opacity="0.52"/>
+    <rect x="398" y="218" width="22" height="76" rx="11" fill="url(#sgGold)" fill-opacity="0.88"/>
+    <!-- Center play-spark node -->
+    <circle cx="256" cy="256" r="16" fill="#111113"/>
+    <circle cx="256" cy="256" r="9" fill="#FFE047"/>
+  </g>
+</svg>

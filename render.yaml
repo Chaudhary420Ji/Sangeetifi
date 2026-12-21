@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: sangeetifi-engine
+    runtime: docker
+    rootDir: server
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: 8787
+      - key: ALLOWED_ORIGINS
+        value: https://sangeetifi.baniyabinner.workers.dev,http://localhost:5173
