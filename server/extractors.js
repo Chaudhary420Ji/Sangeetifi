@@ -206,17 +206,28 @@ export function resolveCookiesPath() {
   }
 }
 
-async function runYtDlp(args, timeoutMs = 22000) {
+async function runYtDlp(args, timeoutMs = 45000) {
   const runner = await detectYtDlp();
   if (!runner) throw new Error('Extractor engine unavailable');
   const cookiesPath = resolveCookiesPath();
-  const fullArgs = cookiesPath ? ['--cookies', cookiesPath, ...args] : args;
-  const { stdout } = await execFileAsync(runner.cmd, [...runner.baseArgs, ...fullArgs], {
-    timeout: timeoutMs,
-    maxBuffer: 14 * 1024 * 1024,
-    windowsHide: true,
-  });
-  return stdout;
+  const baseFlags = ['--js-runtimes', 'node', '--no-warnings'];
+  const fullArgs = cookiesPath
+    ? [...baseFlags, '--cookies', cookiesPath, ...args]
+    : [...baseFlags, ...args];
+  try {
+    const { stdout } = await execFileAsync(runner.cmd, [...runner.baseArgs, ...fullArgs], {
+      timeout: timeoutMs,
+      maxBuffer: 14 * 1024 * 1024,
+      windowsHide: true,
+    });
+    return stdout;
+  } catch (err) {
+    const stderr = err?.stderr ? String(err.stderr).trim().slice(0, 400) : '';
+    const reason = err?.killed
+      ? `Extractor timed out after ${Math.round(timeoutMs / 1000)}s`
+      : stderr || (err instanceof Error ? err.message : String(err));
+    throw new Error(reason);
+  }
 }
 
 function cleanArtistName(name) {
@@ -580,9 +591,9 @@ async function resolveWithYtDlp(videoId, quality) {
       ytDlpFormatForQuality(quality),
       '-J',
       '--no-playlist',
-      '--no-warnings',
+      '--no-check-formats',
     ],
-    22000,
+    45000,
   );
   const info = JSON.parse(stdout);
   const url = info?.url;
@@ -705,6 +716,7 @@ export async function resolveAudioStream(
   resolvers.push(() => resolveWithPiped(videoId, normQ, skipSources));
   resolvers.push(() => resolveWithInvidious(videoId, normQ, skipSources));
 
+  let firstErr = null;
   let lastErr = null;
   for (const resolver of resolvers) {
     try {
@@ -715,10 +727,11 @@ export async function resolveAudioStream(
       });
       return result;
     } catch (err) {
+      if (!firstErr) firstErr = err;
       lastErr = err;
     }
   }
-  throw lastErr || new Error('Could not resolve audio stream');
+  throw firstErr || lastErr || new Error('Could not resolve audio stream');
 }
 
 // ---------- Official Video Stream Resolution (Synced Song | Video Mode) ----------
@@ -737,9 +750,9 @@ export async function resolveVideoStream(videoId, { forceRefresh = false } = {})
       'bestvideo[ext=mp4][height<=720]/bestvideo[ext=webm][height<=720]/bestvideo[height<=720]/best[ext=mp4]/best',
       '-J',
       '--no-playlist',
-      '--no-warnings',
+      '--no-check-formats',
     ],
-    22000,
+    45000,
   );
   const info = JSON.parse(stdout);
   const url = info?.url;
