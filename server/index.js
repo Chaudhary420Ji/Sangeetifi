@@ -15,6 +15,7 @@ import {
   normalizeQuality,
   PIPED_INSTANCES,
   resolveAudioStream,
+  resolveCookiesPath,
   resolveVideoStream,
   searchTracks,
 } from './extractors.js';
@@ -74,6 +75,7 @@ app.get('/api/health', async (_req, res) => {
     ok: true,
     service: 'sangeetifi-engine',
     engineReady: Boolean(engine),
+    cookiesConfigured: Boolean(resolveCookiesPath()),
     fallbacksReady: PIPED_INSTANCES.length + INVIDIOUS_INSTANCES.length,
     timestamp: new Date().toISOString(),
   });
@@ -373,7 +375,9 @@ app.use((err, _req, res, _next) => {
 
 app.listen(PORT, '0.0.0.0', async () => {
   const engine = await detectYtDlp();
+  const hasCookies = Boolean(resolveCookiesPath());
   console.log(`\n  Sangeetifi streaming engine listening on http://localhost:${PORT}`);
   console.log(`  Primary extractor: ${engine ? 'ready' : 'fallback mode'}`);
+  console.log(`  Auth cookies file: ${hasCookies ? 'detected' : 'none'}`);
   console.log(`  Fallback pool: ${PIPED_INSTANCES.length + INVIDIOUS_INSTANCES.length} nodes\n`);
 });

@@ -162,7 +162,7 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({ onOpenSleepTimer }) => {
       </div>
 
       {/* Desktop / Tablet full-width bottom player bar */}
-      <div className="sg-glass fixed bottom-0 left-0 right-0 z-30 hidden border-t border-[#FACC15]/18 px-5 py-2.5 md:grid md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)] md:items-center md:gap-6">
+      <div className="sg-player-surface fixed bottom-0 left-0 right-0 z-30 hidden border-t border-[#FACC15]/22 px-5 py-2.5 md:grid md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(0,1fr)] md:items-center md:gap-6">
         {/* Left: Track meta */}
         <div className="flex min-w-0 items-center gap-3">
           <button

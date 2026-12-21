@@ -1,4 +1,7 @@
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -162,10 +165,53 @@ export async function detectYtDlp() {
   return null;
 }
 
+const DEFAULT_COOKIES_PATH = '/etc/secrets/cookies.txt';
+const TEMP_COOKIES_COPY = path.join(os.tmpdir(), 'sangeetifi-yt-cookies.txt');
+let cookiesCache = { srcPath: null, mtimeMs: 0, usablePath: null };
+
+export function resolveCookiesPath() {
+  const candidate = (process.env.YTDLP_COOKIES_PATH || DEFAULT_COOKIES_PATH).trim();
+  if (!candidate) return null;
+  try {
+    const stat = fs.statSync(candidate);
+    if (!stat.isFile() || stat.size === 0) return null;
+
+    if (
+      cookiesCache.srcPath === candidate &&
+      cookiesCache.mtimeMs === stat.mtimeMs &&
+      cookiesCache.usablePath &&
+      fs.existsSync(cookiesCache.usablePath)
+    ) {
+      return cookiesCache.usablePath;
+    }
+
+    // If mounted read-only (e.g. Render Secret Files at /etc/secrets/cookies.txt),
+    // mirror to a private temp file so yt-dlp never fails with EROFS when writing cookies.
+    try {
+      fs.accessSync(candidate, fs.constants.W_OK);
+      cookiesCache = { srcPath: candidate, mtimeMs: stat.mtimeMs, usablePath: candidate };
+      return candidate;
+    } catch {
+      fs.copyFileSync(candidate, TEMP_COOKIES_COPY);
+      try {
+        fs.chmodSync(TEMP_COOKIES_COPY, 0o600);
+      } catch {
+        // ignore chmod errors on platforms without POSIX modes
+      }
+      cookiesCache = { srcPath: candidate, mtimeMs: stat.mtimeMs, usablePath: TEMP_COOKIES_COPY };
+      return TEMP_COOKIES_COPY;
+    }
+  } catch {
+    return null;
+  }
+}
+
 async function runYtDlp(args, timeoutMs = 22000) {
   const runner = await detectYtDlp();
   if (!runner) throw new Error('Extractor engine unavailable');
-  const { stdout } = await execFileAsync(runner.cmd, [...runner.baseArgs, ...args], {
+  const cookiesPath = resolveCookiesPath();
+  const fullArgs = cookiesPath ? ['--cookies', cookiesPath, ...args] : args;
+  const { stdout } = await execFileAsync(runner.cmd, [...runner.baseArgs, ...fullArgs], {
     timeout: timeoutMs,
     maxBuffer: 14 * 1024 * 1024,
     windowsHide: true,
