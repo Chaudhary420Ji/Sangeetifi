@@ -210,7 +210,7 @@ async function runYtDlp(args, timeoutMs = 45000) {
   const runner = await detectYtDlp();
   if (!runner) throw new Error('Extractor engine unavailable');
   const cookiesPath = resolveCookiesPath();
-  const baseFlags = ['--js-runtimes', 'node', '--no-warnings'];
+  const baseFlags = ['--js-runtimes', 'node', '--remote-components', 'ejs:github', '--no-warnings'];
   const fullArgs = cookiesPath
     ? [...baseFlags, '--cookies', cookiesPath, ...args]
     : [...baseFlags, ...args];
@@ -546,14 +546,14 @@ export async function searchTracks(query, limit = 20, { type = 'song', strictOff
 function ytDlpFormatForQuality(quality) {
   switch (quality) {
     case 'saver':
-      return 'bestaudio[abr<=96]/bestaudio[ext=m4a][abr<=128]/bestaudio[ext=webm]/bestaudio';
+      return 'bestaudio[abr<=96]/bestaudio[ext=m4a][abr<=128]/bestaudio[ext=webm]/bestaudio/best';
     case 'high':
-      return 'bestaudio[acodec=opus][abr<=165]/bestaudio[ext=m4a][abr<=165]/bestaudio[ext=webm]/bestaudio';
+      return 'bestaudio[acodec=opus][abr<=165]/bestaudio[ext=m4a][abr<=165]/bestaudio[ext=webm]/bestaudio/best';
     case 'ultra':
     case 'auto':
     default:
       // Prefer highest-bitrate Opus/WebM or AAC/M4A with zero re-encoding
-      return 'bestaudio[acodec=opus][abr>=128]/bestaudio[ext=m4a][abr>=128]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio';
+      return 'bestaudio[acodec=opus][abr>=128]/bestaudio[ext=m4a][abr>=128]/bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best';
   }
 }
 
