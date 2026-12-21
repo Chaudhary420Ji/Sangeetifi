@@ -1,0 +1,20 @@
+name: Keep Render Backend Alive
+
+on:
+  schedule:
+    # Har 14 minute mein ping karega (Render free tier ~15 min mein sleep hota hai)
+    - cron: '*/14 * * * *'
+  workflow_dispatch: # Taaki aap GitHub se manually bhi run/test kar sako
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Sangeetifi Render Health Endpoint
+        run: |
+          status=$(curl -s -o /dev/null -w "%{http_code}" https://sangeetifi-engine.onrender.com/api/health)
+          echo "HTTP Status: $status"
+          if [ "$status" -ne 200 ]; then
+            echo "Server waking up or returned non-200 status"
+          fi
+          
