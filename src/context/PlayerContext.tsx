@@ -379,15 +379,17 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     prepareTrack(currentTrack.id, quality, false).then((info) => {
       if (!cancelled && info) setStreamInfo(info);
     });
-    // Pre-resolve & warm the next 2–3 tracks in the queue for instant skipping
-    const upcoming = queue.slice(queueIndex + 1, queueIndex + 4);
-    upcoming.forEach((t, idx) => {
-      window.setTimeout(() => {
-        prepareTrack(t.id, quality, idx === 0);
-      }, 450 * (idx + 1));
-    });
+    // Pre-resolve the single next track gently after playback settles (avoids spiking server CPU/RAM)
+    const nextUp = queue[queueIndex + 1];
+    let prefetchTimer: number | undefined;
+    if (nextUp) {
+      prefetchTimer = window.setTimeout(() => {
+        prepareTrack(nextUp.id, quality, false);
+      }, 3000);
+    }
     return () => {
       cancelled = true;
+      if (prefetchTimer) window.clearTimeout(prefetchTimer);
     };
   }, [currentTrack?.id, quality, queue, queueIndex]);
 

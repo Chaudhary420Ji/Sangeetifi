@@ -41,12 +41,22 @@ const STREAM_CACHE_TTL_MS = 25 * 60 * 1000;
 const HOME_CACHE_TTL_MS = 12 * 60 * 1000;
 const MAX_LRU_ITEMS = 160;
 
-// Bounded LRU Maps for instant track switching
+// Bounded LRU Maps for instant track switching + in-flight coalescing
 const streamCache = new Map();
+const streamInflight = new Map();
 const videoCache = new Map();
+const videoInflight = new Map();
 const metadataCache = new Map();
 let homeCache = { expiresAt: 0, data: null };
 let ytDlpRunner = undefined;
+
+// Serialize yt-dlp invocations (concurrency=1) so 512MB free-tier containers never OOM
+let ytDlpChain = Promise.resolve();
+function withYtDlpLock(fn) {
+  const run = ytDlpChain.then(fn, fn);
+  ytDlpChain = run.catch(() => {});
+  return run;
+}
 
 function lruGet(map, key) {
   const entry = map.get(key);
@@ -207,27 +217,29 @@ export function resolveCookiesPath() {
 }
 
 async function runYtDlp(args, timeoutMs = 45000) {
-  const runner = await detectYtDlp();
-  if (!runner) throw new Error('Extractor engine unavailable');
-  const cookiesPath = resolveCookiesPath();
-  const baseFlags = ['--js-runtimes', 'node', '--remote-components', 'ejs:github', '--no-warnings'];
-  const fullArgs = cookiesPath
-    ? [...baseFlags, '--cookies', cookiesPath, ...args]
-    : [...baseFlags, ...args];
-  try {
-    const { stdout } = await execFileAsync(runner.cmd, [...runner.baseArgs, ...fullArgs], {
-      timeout: timeoutMs,
-      maxBuffer: 14 * 1024 * 1024,
-      windowsHide: true,
-    });
-    return stdout;
-  } catch (err) {
-    const stderr = err?.stderr ? String(err.stderr).trim().slice(0, 400) : '';
-    const reason = err?.killed
-      ? `Extractor timed out after ${Math.round(timeoutMs / 1000)}s`
-      : stderr || (err instanceof Error ? err.message : String(err));
-    throw new Error(reason);
-  }
+  return withYtDlpLock(async () => {
+    const runner = await detectYtDlp();
+    if (!runner) throw new Error('Extractor engine unavailable');
+    const cookiesPath = resolveCookiesPath();
+    const baseFlags = ['--js-runtimes', 'node', '--remote-components', 'ejs:github', '--no-warnings'];
+    const fullArgs = cookiesPath
+      ? [...baseFlags, '--cookies', cookiesPath, ...args]
+      : [...baseFlags, ...args];
+    try {
+      const { stdout } = await execFileAsync(runner.cmd, [...runner.baseArgs, ...fullArgs], {
+        timeout: timeoutMs,
+        maxBuffer: 14 * 1024 * 1024,
+        windowsHide: true,
+      });
+      return stdout;
+    } catch (err) {
+      const stderr = err?.stderr ? String(err.stderr).trim().slice(0, 400) : '';
+      const reason = err?.killed
+        ? `Extractor timed out after ${Math.round(timeoutMs / 1000)}s`
+        : stderr || (err instanceof Error ? err.message : String(err));
+      throw new Error(reason);
+    }
+  });
 }
 
 function cleanArtistName(name) {
@@ -711,27 +723,40 @@ export async function resolveAudioStream(
     return cached.data;
   }
 
-  const resolvers = [];
-  if (!skipSources.has('primary')) resolvers.push(() => resolveWithYtDlp(videoId, normQ));
-  resolvers.push(() => resolveWithPiped(videoId, normQ, skipSources));
-  resolvers.push(() => resolveWithInvidious(videoId, normQ, skipSources));
-
-  let firstErr = null;
-  let lastErr = null;
-  for (const resolver of resolvers) {
-    try {
-      const result = await resolver();
-      lruSet(streamCache, cacheKey, {
-        data: result,
-        expiresAt: Date.now() + STREAM_CACHE_TTL_MS,
-      });
-      return result;
-    } catch (err) {
-      if (!firstErr) firstErr = err;
-      lastErr = err;
-    }
+  // Coalesce concurrent requests (e.g. /api/prepare + /api/stream) into one extraction
+  if (!forceRefresh && skipSources.size === 0 && streamInflight.has(cacheKey)) {
+    return streamInflight.get(cacheKey);
   }
-  throw firstErr || lastErr || new Error('Could not resolve audio stream');
+
+  const task = (async () => {
+    const resolvers = [];
+    if (!skipSources.has('primary')) resolvers.push(() => resolveWithYtDlp(videoId, normQ));
+    resolvers.push(() => resolveWithPiped(videoId, normQ, skipSources));
+    resolvers.push(() => resolveWithInvidious(videoId, normQ, skipSources));
+
+    let firstErr = null;
+    let lastErr = null;
+    for (const resolver of resolvers) {
+      try {
+        const result = await resolver();
+        lruSet(streamCache, cacheKey, {
+          data: result,
+          expiresAt: Date.now() + STREAM_CACHE_TTL_MS,
+        });
+        return result;
+      } catch (err) {
+        if (!firstErr) firstErr = err;
+        lastErr = err;
+      }
+    }
+    throw firstErr || lastErr || new Error('Could not resolve audio stream');
+  })();
+
+  if (!forceRefresh && skipSources.size === 0) {
+    streamInflight.set(cacheKey, task);
+    task.finally(() => streamInflight.delete(cacheKey));
+  }
+  return task;
 }
 
 // ---------- Official Video Stream Resolution (Synced Song | Video Mode) ----------
@@ -741,35 +766,47 @@ export async function resolveVideoStream(videoId, { forceRefresh = false } = {})
   const cached = lruGet(videoCache, videoId);
   if (!forceRefresh && cached) return cached.data;
 
-  // Video mode plays muted alongside the high-fidelity Web Audio deck,
-  // so adaptive video-only MP4/WebM (<=720p) gives crisp playback on every track!
-  const stdout = await runYtDlp(
-    [
-      `https://www.youtube.com/watch?v=${videoId}`,
-      '-f',
-      'bestvideo[ext=mp4][height<=720]/bestvideo[ext=webm][height<=720]/bestvideo[height<=720]/best[ext=mp4]/best',
-      '-J',
-      '--no-playlist',
-      '--no-check-formats',
-    ],
-    45000,
-  );
-  const info = JSON.parse(stdout);
-  const url = info?.url;
-  if (!url) throw new Error('Video stream unavailable');
-  const result = {
-    url,
-    mimeType: info?.ext === 'webm' ? 'video/webm' : 'video/mp4',
-    contentLength: Number(info?.filesize || info?.filesize_approx || 0) || undefined,
-    resolution: info?.height ? `${info.height}p` : 'HD',
-    headers: info?.http_headers || {},
-    source: 'primary-video',
-  };
-  lruSet(videoCache, videoId, {
-    data: result,
-    expiresAt: Date.now() + STREAM_CACHE_TTL_MS,
-  });
-  return result;
+  if (!forceRefresh && videoInflight.has(videoId)) {
+    return videoInflight.get(videoId);
+  }
+
+  const task = (async () => {
+    // Video mode plays muted alongside the high-fidelity Web Audio deck,
+    // so adaptive video-only MP4/WebM (<=720p) gives crisp playback on every track!
+    const stdout = await runYtDlp(
+      [
+        `https://www.youtube.com/watch?v=${videoId}`,
+        '-f',
+        'bestvideo[ext=mp4][height<=720]/bestvideo[ext=webm][height<=720]/bestvideo[height<=720]/best[ext=mp4]/best',
+        '-J',
+        '--no-playlist',
+        '--no-check-formats',
+      ],
+      45000,
+    );
+    const info = JSON.parse(stdout);
+    const url = info?.url;
+    if (!url) throw new Error('Video stream unavailable');
+    const result = {
+      url,
+      mimeType: info?.ext === 'webm' ? 'video/webm' : 'video/mp4',
+      contentLength: Number(info?.filesize || info?.filesize_approx || 0) || undefined,
+      resolution: info?.height ? `${info.height}p` : 'HD',
+      headers: info?.http_headers || {},
+      source: 'primary-video',
+    };
+    lruSet(videoCache, videoId, {
+      data: result,
+      expiresAt: Date.now() + STREAM_CACHE_TTL_MS,
+    });
+    return result;
+  })();
+
+  if (!forceRefresh) {
+    videoInflight.set(videoId, task);
+    task.finally(() => videoInflight.delete(videoId));
+  }
+  return task;
 }
 
 // ---------- Metadata, Radio, Mood+Artist Vibe & Podcasts ----------
