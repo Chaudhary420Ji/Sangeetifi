@@ -10,7 +10,7 @@ export const ToastContainer: React.FC = () => {
     <div
       aria-live="polite"
       aria-atomic="false"
-      className="pointer-events-none fixed left-1/2 top-16 z-[90] flex w-[min(92vw,24rem)] -translate-x-1/2 flex-col gap-2 md:left-auto md:right-16 md:top-4 md:translate-x-0"
+      className="pointer-events-none fixed left-1/2 top-16 z-[90] flex w-[min(92vw,24rem)] -translate-x-1/2 flex-col gap-2 md:left-auto md:right-6 md:top-16 md:translate-x-0"
     >
       {toasts.map((toast) => {
         const icon =

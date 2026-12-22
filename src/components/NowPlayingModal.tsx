@@ -143,7 +143,7 @@ export const NowPlayingModal: React.FC<NowPlayingModalProps> = ({
       setVideoErrorMsg('Video is taking too long to load.');
       releaseVideoElement();
       pushToast('Video timed out — tap Retry or continue in Song mode', 'warning');
-    }, 22_000);
+    }, 40_000);
     return () => clearVideoTimeout();
   }, [nowPlayingOpen, mediaMode, isPodcast, videoStatus, currentTrack?.id, videoRetry, pushToast]);
 
