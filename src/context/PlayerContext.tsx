@@ -366,7 +366,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   }, [crossfadeEnabled, crossfadeSeconds, repeat]);
   useEffect(() => { audioEngine.setEq(eq); }, [eq]);
 
-  // Extract dominant ambient color + resolve codec/bitrate badge whenever active track changes
+  // Extract dominant ambient color + resolve codec/bitrate badge ONLY after audio settles
+  // (never compete with active stream startup on low-CPU servers!)
   useEffect(() => {
     if (!currentTrack) {
       setStreamInfo(null);
@@ -377,25 +378,33 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     extractDominantColor(currentTrack.thumbnail).then((hex) => {
       if (!cancelled) setAmbientColor(hex);
     });
-    prepareTrack(currentTrack.id, quality, false, controller.signal).then((info) => {
-      if (!cancelled && info) setStreamInfo(info);
-    });
-    // Pre-resolve the single next track gently after playback settles (avoids competing on low-CPU hosts)
+
+    // Wait briefly so <audio> gets 100% priority on startup, then fetch codec badge (instant cache hit!)
+    const badgeTimer = window.setTimeout(() => {
+      if (!controller.signal.aborted) {
+        prepareTrack(currentTrack.id, quality, false, controller.signal).then((info) => {
+          if (!cancelled && info) setStreamInfo(info);
+        });
+      }
+    }, 1500);
+
+    // Pre-resolve the single next track gently after playback is flowing
     const nextUp = queue[queueIndex + 1];
     let prefetchTimer: number | undefined;
-    if (nextUp && nextUp.id !== currentTrack.id) {
+    if (isPlaying && nextUp && nextUp.id !== currentTrack.id) {
       prefetchTimer = window.setTimeout(() => {
         if (!controller.signal.aborted) {
           prepareTrack(nextUp.id, quality, false, controller.signal);
         }
-      }, 5000);
+      }, 6000);
     }
     return () => {
       cancelled = true;
       controller.abort();
+      window.clearTimeout(badgeTimer);
       if (prefetchTimer) window.clearTimeout(prefetchTimer);
     };
-  }, [currentTrack?.id, quality, queue, queueIndex]);
+  }, [currentTrack?.id, quality, queue, queueIndex, isPlaying]);
 
   // Reset video mode on track change only if track is a podcast
   useEffect(() => {

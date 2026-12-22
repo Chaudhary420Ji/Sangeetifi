@@ -756,21 +756,31 @@ function cacheDaemonBundle(videoId, bundle) {
   };
   lruSet(metadataCache, videoId, { ...normTrack, cachedAt: Date.now() });
 
-  // Populate ALL 4 audio quality tiers from the single extraction!
+  // Populate ALL 4 audio quality tiers + backup candidates from the single extraction!
   for (const tier of ['auto', 'ultra', 'high', 'saver']) {
-    const a = bundle.audio?.[tier];
-    if (a?.url) {
+    const rawList = Array.isArray(bundle.audioCandidates?.[tier]) && bundle.audioCandidates[tier].length > 0
+      ? bundle.audioCandidates[tier]
+      : bundle.audio?.[tier]
+        ? [bundle.audio[tier]]
+        : [];
+    const normalizedCandidates = rawList
+      .filter((a) => a?.url)
+      .map((a) => ({
+        url: a.url,
+        mimeType: a.mimeType,
+        codec: a.codec,
+        bitrate: a.bitrate || undefined,
+        qualityLabel: formatQualityLabel(a.codec, a.bitrate),
+        contentLength: a.contentLength || undefined,
+        source: 'primary',
+        headers: a.headers || {},
+        track: normTrack,
+      }));
+    if (normalizedCandidates.length > 0) {
       lruSet(streamCache, `${videoId}:${tier}`, {
         data: {
-          url: a.url,
-          mimeType: a.mimeType,
-          codec: a.codec,
-          bitrate: a.bitrate || undefined,
-          qualityLabel: formatQualityLabel(a.codec, a.bitrate),
-          contentLength: a.contentLength || undefined,
-          source: 'primary',
-          headers: a.headers || {},
-          track: normTrack,
+          ...normalizedCandidates[0],
+          candidates: normalizedCandidates,
         },
         expiresAt,
       });

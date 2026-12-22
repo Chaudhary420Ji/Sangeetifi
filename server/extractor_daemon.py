@@ -1,8 +1,8 @@
 """
 Sangeetifi persistent extractor daemon.
 Keeps yt_dlp.YoutubeDL warm in memory so track/video extraction skips repeated
-Python & module-import overhead (~4-6s saved per track) and keeps peak RAM low.
-Protocol: one JSON request per line on stdin, one JSON response per line on stdout.
+Python & module-import overhead and caches BOTH audio (with instant failover
+candidates) and 720p video from ONE single call.
 """
 import json
 import os
@@ -16,52 +16,68 @@ except Exception as exc:
     sys.exit(2)
 
 
-def pick_audio_format(formats, tier):
-    audio_only = [
-        f for f in formats
-        if f.get("url") and f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none")
-    ]
-    if not audio_only:
-        # Fallback: muxed format with audio
-        audio_only = [f for f in formats if f.get("url") and f.get("acodec") not in (None, "none")]
-    if not audio_only:
-        return None
-
-    def score(f):
-        acodec = str(f.get("acodec") or "").lower()
-        ext = str(f.get("ext") or "").lower()
-        abr = float(f.get("abr") or f.get("tbr") or 0)
-        is_opus = "opus" in acodec or ext == "webm"
-        is_aac = "mp4a" in acodec or ext in ("m4a", "mp4")
-
-        if tier == "saver":
-            base = 300 if (0 < abr <= 96) else (180 if abr <= 128 else 0)
-            return base - max(0, abr - 96)
-        if tier == "high":
-            if abr > 175:
-                return 100 - (abr - 175)
-            return (220 if is_opus else (210 if is_aac else 100)) + min(abr, 170)
-        # auto / ultra: highest-bitrate Opus/AAC with zero re-encoding
-        return (260 if is_opus else (250 if is_aac else 100)) + min(abr * 2, 512)
-
-    best = max(audio_only, key=score)
-    ext = str(best.get("ext") or "m4a").lower()
-    acodec = str(best.get("acodec") or "").lower()
+def format_to_audio(f):
+    ext = str(f.get("ext") or "m4a").lower()
+    acodec = str(f.get("acodec") or "").lower()
     mime = "audio/webm" if (ext in ("webm", "opus") or "opus" in acodec) else (
         "audio/mp4" if ext in ("m4a", "mp4") else "audio/mpeg"
     )
     codec = "OPUS" if ("opus" in acodec or ext == "webm") else (
         "AAC" if ("mp4a" in acodec or ext in ("m4a", "mp4")) else "MP3"
     )
-    abr = int(round(float(best.get("abr") or best.get("tbr") or 0))) or None
+    abr = int(round(float(f.get("abr") or f.get("tbr") or 0))) or None
     return {
-        "url": best["url"],
+        "url": f["url"],
         "mimeType": mime,
         "codec": codec,
         "bitrate": abr,
-        "contentLength": int(best.get("filesize") or best.get("filesize_approx") or 0) or None,
-        "headers": best.get("http_headers") or {},
+        "itag": str(f.get("format_id") or ""),
+        "contentLength": int(f.get("filesize") or f.get("filesize_approx") or 0) or None,
+        "headers": f.get("http_headers") or {},
     }
+
+
+def pick_audio_candidates(formats, tier):
+    audio_only = [
+        f for f in formats
+        if f.get("url") and f.get("vcodec") in (None, "none") and f.get("acodec") not in (None, "none")
+    ]
+    if not audio_only:
+        audio_only = [f for f in formats if f.get("url") and f.get("acodec") not in (None, "none")]
+    if not audio_only:
+        return []
+
+    def score(f):
+        acodec = str(f.get("acodec") or "").lower()
+        ext = str(f.get("ext") or "").lower()
+        abr = float(f.get("abr") or f.get("tbr") or 0)
+        is_aac = "mp4a" in acodec or ext in ("m4a", "mp4")
+        is_opus = "opus" in acodec or ext == "webm"
+
+        if tier == "saver":
+            base = 340 if (0 < abr <= 96) else (190 if abr <= 128 else 0)
+            return base + (25 if is_aac else 0) - max(0, abr - 96)
+        if tier == "high":
+            if abr > 175:
+                return 100 - (abr - 175)
+            # Prefer AAC M4A first (widest browser compatibility & avoids WebM 403s)
+            return (260 if is_aac else (225 if is_opus else 100)) + min(abr, 170)
+        # auto / ultra: prefer high-bitrate AAC M4A, then OPUS WebM
+        return (280 if is_aac else (250 if is_opus else 100)) + min(abr * 2, 512)
+
+    ranked = sorted(audio_only, key=score, reverse=True)
+    # Keep up to 4 distinct backup formats (mixing AAC + OPUS + fallback bitrate)
+    # so if one returns HTTP 403, Node switches instantly in <300ms with zero re-extraction!
+    chosen = []
+    seen_url = set()
+    for f in ranked:
+        if f["url"] in seen_url:
+            continue
+        seen_url.add(f["url"])
+        chosen.append(format_to_audio(f))
+        if len(chosen) >= 4:
+            break
+    return chosen
 
 
 def pick_video_format(formats):
@@ -86,7 +102,6 @@ def pick_video_format(formats):
     def score(f):
         ext = str(f.get("ext") or "").lower()
         height = int(f.get("height") or 0)
-        # Prefer 480p-720p MP4 for fast browser startup + crisp clarity on low bandwidth
         ext_bonus = 400 if ext == "mp4" else (250 if ext == "webm" else 100)
         h_bonus = height if height <= 720 else 720 - (height - 720)
         return ext_bonus + h_bonus
@@ -110,7 +125,7 @@ def build_ydl(cookies_path):
         "no_warnings": True,
         "check_formats": False,
         "extract_flat": False,
-        "socket_timeout": 15,
+        "socket_timeout": 12,
         "extractor_args": {
             "youtube": {
                 "skip": ["translated_subs", "hls", "dash"],
@@ -143,7 +158,6 @@ def main():
             active_mtime = mtime
         return ydl
 
-    # Signal ready
     sys.stdout.write(json.dumps({"ready": True}) + "\n")
     sys.stdout.flush()
 
@@ -164,10 +178,13 @@ def main():
             thumbs = info.get("thumbnails") or []
             thumb = thumbs[-1].get("url") if thumbs else info.get("thumbnail")
 
-            audio_tiers = {
-                tier: pick_audio_format(formats, tier)
-                for tier in ("auto", "ultra", "high", "saver")
-            }
+            audio_tiers = {}
+            audio_fallbacks = {}
+            for tier in ("auto", "ultra", "high", "saver"):
+                cands = pick_audio_candidates(formats, tier)
+                audio_tiers[tier] = cands[0] if cands else None
+                audio_fallbacks[tier] = cands
+
             if not any(audio_tiers.values()):
                 raise RuntimeError("No playable audio format found")
 
@@ -176,6 +193,7 @@ def main():
                 "id": req_id,
                 "ok": True,
                 "audio": audio_tiers,
+                "audioCandidates": audio_fallbacks,
                 "video": video,
                 "track": {
                     "id": video_id,

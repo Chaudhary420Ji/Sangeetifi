@@ -274,78 +274,97 @@ async function proxyMediaStream(req, res, resolverFn, { isVideo = false } = {}) 
 
     if (abortController.signal.aborted) return;
 
-    const upstreamHeaders = {
-      'User-Agent':
-        resolved.headers?.['User-Agent'] ||
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      Accept: '*/*',
-      'Accept-Encoding': 'identity',
-    };
+    // Try ALL cached format candidates (e.g. AAC 128k -> OPUS 128k -> AAC 49k) in <300ms
+    // instead of re-running yt-dlp for another 30s when one format returns 403!
+    const candidates =
+      !isVideo && Array.isArray(resolved.candidates) && resolved.candidates.length > 0
+        ? resolved.candidates
+        : [resolved];
 
-    if (req.headers.range) {
-      upstreamHeaders.Range = req.headers.range;
+    for (const cand of candidates) {
+      if (abortController.signal.aborted) return;
+
+      const upstreamHeaders = {
+        'User-Agent':
+          cand.headers?.['User-Agent'] ||
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: '*/*',
+        'Accept-Encoding': 'identity',
+      };
+
+      if (req.headers.range) {
+        upstreamHeaders.Range = req.headers.range;
+      }
+
+      // Timeout ONLY the initial upstream header handshake so long streams aren't cut off
+      const connectTimer = setTimeout(() => abortController.abort(), 14_000);
+      try {
+        const upstream = await fetch(cand.url, {
+          method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+          headers: upstreamHeaders,
+          signal: abortController.signal,
+          redirect: 'follow',
+        });
+        clearTimeout(connectTimer);
+
+        if (!upstream.ok && upstream.status !== 206) {
+          lastError = new Error(`Upstream returned HTTP ${upstream.status}`);
+          continue; // immediately try next cached format candidate!
+        }
+
+        // Promote the working candidate to index 0 so future Range seeks hit 206 immediately
+        if (!isVideo && Array.isArray(resolved.candidates) && resolved.candidates[0]?.url !== cand.url) {
+          resolved.candidates = [cand, ...resolved.candidates.filter((c) => c.url !== cand.url)];
+        }
+
+        const contentType =
+          upstream.headers.get('content-type') || cand.mimeType || (isVideo ? 'video/mp4' : 'audio/mp4');
+        const contentLength = upstream.headers.get('content-length');
+        const contentRange = upstream.headers.get('content-range');
+        const acceptRanges = upstream.headers.get('accept-ranges') || 'bytes';
+
+        res.status(upstream.status);
+        res.setHeader('Content-Type', contentType);
+        res.setHeader('Accept-Ranges', acceptRanges);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        if (!isVideo) {
+          if (cand.codec) res.setHeader('X-Sangeetifi-Codec', cand.codec);
+          if (cand.bitrate) res.setHeader('X-Sangeetifi-Bitrate', String(cand.bitrate));
+          if (cand.qualityLabel) {
+            // HTTP headers must be pure ASCII / Latin-1 (replace Unicode bullet)
+            res.setHeader('X-Sangeetifi-Quality', cand.qualityLabel.replace(/[^\x20-\x7E]/g, '|'));
+          }
+        }
+        if (contentLength) res.setHeader('Content-Length', contentLength);
+        if (contentRange) res.setHeader('Content-Range', contentRange);
+
+        if (req.method === 'HEAD' || !upstream.body) return res.end();
+
+        activeNodeStream = Readable.fromWeb(upstream.body);
+        activeNodeStream.on('error', (err) => {
+          if (!abortController.signal.aborted && !res.writableEnded) {
+            res.destroy(err);
+          }
+        });
+        res.on('error', () => cleanup());
+        activeNodeStream.pipe(res);
+        return;
+      } catch (err) {
+        clearTimeout(connectTimer);
+        if (res.writableEnded || res.destroyed) return;
+        if (abortController.signal.aborted) {
+          lastError = new Error('Upstream connection timed out');
+          break;
+        }
+        lastError = err;
+      }
     }
 
-    // Timeout ONLY the initial upstream header handshake so long streams aren't cut off
-    const connectTimer = setTimeout(() => abortController.abort(), 20_000);
-    try {
-      const upstream = await fetch(resolved.url, {
-        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-        headers: upstreamHeaders,
-        signal: abortController.signal,
-        redirect: 'follow',
-      });
-      clearTimeout(connectTimer);
-
-      if (!upstream.ok && upstream.status !== 206) {
-        lastError = new Error(`Upstream returned HTTP ${upstream.status}`);
-        skipSources.add(resolved.source);
-        continue;
-      }
-
-      const contentType =
-        upstream.headers.get('content-type') || resolved.mimeType || (isVideo ? 'video/mp4' : 'audio/mp4');
-      const contentLength = upstream.headers.get('content-length');
-      const contentRange = upstream.headers.get('content-range');
-      const acceptRanges = upstream.headers.get('accept-ranges') || 'bytes';
-
-      res.status(upstream.status);
-      res.setHeader('Content-Type', contentType);
-      res.setHeader('Accept-Ranges', acceptRanges);
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      if (!isVideo) {
-        if (resolved.codec) res.setHeader('X-Sangeetifi-Codec', resolved.codec);
-        if (resolved.bitrate) res.setHeader('X-Sangeetifi-Bitrate', String(resolved.bitrate));
-        if (resolved.qualityLabel) {
-          // HTTP headers must be pure ASCII / Latin-1 (replace Unicode bullet)
-          res.setHeader('X-Sangeetifi-Quality', resolved.qualityLabel.replace(/[^\x20-\x7E]/g, '|'));
-        }
-      }
-      if (contentLength) res.setHeader('Content-Length', contentLength);
-      if (contentRange) res.setHeader('Content-Range', contentRange);
-
-      if (req.method === 'HEAD' || !upstream.body) return res.end();
-
-      activeNodeStream = Readable.fromWeb(upstream.body);
-      activeNodeStream.on('error', (err) => {
-        if (!abortController.signal.aborted && !res.writableEnded) {
-          res.destroy(err);
-        }
-      });
-      res.on('error', () => cleanup());
-      activeNodeStream.pipe(res);
-      return;
-    } catch (err) {
-      clearTimeout(connectTimer);
-      if (res.writableEnded || res.destroyed) return;
-      if (abortController.signal.aborted) {
-        lastError = new Error('Upstream connection timed out');
-        break;
-      }
-      lastError = err;
-      skipSources.add(resolved.source);
-    }
+    if (abortController.signal.aborted) break;
+    // Never waste 30s+ re-extracting the same failed primary source unless needed
+    if (resolved.source === 'primary') break;
+    skipSources.add(resolved.source);
   }
 
   if (!res.headersSent) {
