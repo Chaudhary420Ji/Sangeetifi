@@ -372,23 +372,27 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setStreamInfo(null);
       return;
     }
+    const controller = new AbortController();
     let cancelled = false;
     extractDominantColor(currentTrack.thumbnail).then((hex) => {
       if (!cancelled) setAmbientColor(hex);
     });
-    prepareTrack(currentTrack.id, quality, false).then((info) => {
+    prepareTrack(currentTrack.id, quality, false, controller.signal).then((info) => {
       if (!cancelled && info) setStreamInfo(info);
     });
     // Pre-resolve the single next track gently after playback settles (avoids spiking server CPU/RAM)
     const nextUp = queue[queueIndex + 1];
     let prefetchTimer: number | undefined;
-    if (nextUp) {
+    if (nextUp && nextUp.id !== currentTrack.id) {
       prefetchTimer = window.setTimeout(() => {
-        prepareTrack(nextUp.id, quality, false);
+        if (!controller.signal.aborted) {
+          prepareTrack(nextUp.id, quality, false, controller.signal);
+        }
       }, 3000);
     }
     return () => {
       cancelled = true;
+      controller.abort();
       if (prefetchTimer) window.clearTimeout(prefetchTimer);
     };
   }, [currentTrack?.id, quality, queue, queueIndex]);
@@ -872,36 +876,56 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     pushToast('Switch Bluetooth or speaker output from your device control center', 'info');
   }, [pushToast]);
 
-  // Queue operations
+  // Queue operations (use stateRef to avoid stale queueIndex closures)
   const queueNext = useCallback(
     (track: Track) => {
-      setQueue((prev) => {
-        if (prev.length === 0) {
-          setTimeout(() => playQueue([track], 0), 0);
-          return [track];
-        }
-        const insertAt = Math.min(queueIndex + 1, prev.length);
-        const next = [...prev];
-        next.splice(insertAt, 0, track);
-        return next;
-      });
+      const curQ = stateRef.current.queue;
+      const curIdx = stateRef.current.queueIndex;
+
+      if (curQ.length === 0 || curIdx < 0) {
+        const nextQueue = [track];
+        setQueue(nextQueue);
+        stateRef.current.queue = nextQueue;
+        loadAndPlayIndex(nextQueue, 0);
+        pushToast(`Playing "${track.title}" next`, 'success');
+        return;
+      }
+
+      const next = [...curQ];
+      // Insert cleanly right after the active track (remove an upcoming duplicate if present)
+      const insertAt = Math.min(curIdx + 1, next.length);
+      const existingUpcoming = next.findIndex((t, i) => i > curIdx && t.id === track.id);
+      if (existingUpcoming > insertAt) {
+        next.splice(existingUpcoming, 1);
+      } else if (existingUpcoming === insertAt) {
+        pushToast(`"${track.title}" is already up next`, 'info');
+        return;
+      }
+      next.splice(insertAt, 0, track);
+      setQueue(next);
+      stateRef.current.queue = next;
       pushToast(`Playing "${track.title}" next`, 'success');
     },
-    [playQueue, pushToast, queueIndex],
+    [loadAndPlayIndex, pushToast],
   );
 
   const addToQueue = useCallback(
     (track: Track) => {
-      setQueue((prev) => {
-        if (prev.length === 0) {
-          setTimeout(() => playQueue([track], 0), 0);
-          return [track];
-        }
-        return [...prev, track];
-      });
+      const curQ = stateRef.current.queue;
+      if (curQ.length === 0) {
+        const nextQueue = [track];
+        setQueue(nextQueue);
+        stateRef.current.queue = nextQueue;
+        loadAndPlayIndex(nextQueue, 0);
+        pushToast(`Playing "${track.title}"`, 'success');
+        return;
+      }
+      const next = [...curQ, track];
+      setQueue(next);
+      stateRef.current.queue = next;
       pushToast(`Added "${track.title}" to queue`, 'success');
     },
-    [playQueue, pushToast],
+    [loadAndPlayIndex, pushToast],
   );
 
   const removeFromQueue = useCallback((index: number) => {

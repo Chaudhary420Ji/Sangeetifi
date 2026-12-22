@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import ytSearch from 'yt-search';
 
 const execFileAsync = promisify(execFile);
 
@@ -37,11 +38,13 @@ export const INVIDIOUS_INSTANCES = parseInstanceList(
 );
 
 const REQUEST_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 8500);
-const STREAM_CACHE_TTL_MS = 25 * 60 * 1000;
-const HOME_CACHE_TTL_MS = 12 * 60 * 1000;
-const MAX_LRU_ITEMS = 160;
+const STREAM_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
+const SEARCH_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const HOME_CACHE_TTL_MS = 20 * 60 * 1000; // 20 minutes
+const MAX_LRU_ITEMS = 200;
 
-// Bounded LRU Maps for instant track switching + in-flight coalescing
+// Bounded LRU Maps for instant search & track switching + in-flight coalescing
+const searchCache = new Map();
 const streamCache = new Map();
 const streamInflight = new Map();
 const videoCache = new Map();
@@ -443,6 +446,41 @@ function normalizeInvidiousItem(item, kind = 'song') {
 
 // ---------- Search ----------
 
+function normalizeYtSearchItem(item, kind = 'song') {
+  const id = isValidVideoId(item?.videoId) ? item.videoId : extractIdFromUrl(item?.url);
+  if (!id) return null;
+  const duration = Math.max(0, Math.round(Number(item?.seconds ?? item?.duration?.seconds) || 0));
+  if (duration <= 0) return null; // skip livestreams
+  const rawChannel = String(item?.author?.name || '').trim();
+  const title = String(item?.title || 'Untitled').trim();
+  const isOfficial =
+    /-\s*topic$/i.test(rawChannel) ||
+    /vevo$/i.test(rawChannel) ||
+    /\bofficial\s*(audio|music\s*video|video|release)\b/i.test(title);
+  return {
+    id,
+    title,
+    artist: cleanArtistName(rawChannel),
+    channel: rawChannel,
+    duration,
+    thumbnail: bestThumbnail(id, item?.thumbnail || item?.image),
+    views: Number(item?.views) || 0,
+    source: 'yt-search',
+    kind,
+    isOfficial,
+    ...(kind === 'podcast' ? { showName: cleanArtistName(rawChannel) } : {}),
+  };
+}
+
+async function searchWithYtSearch(query, limit, kind = 'song') {
+  const res = await ytSearch({ query, hl: 'en', gl: 'US' });
+  const videos = Array.isArray(res?.videos) ? res.videos : [];
+  return videos
+    .map((v) => normalizeYtSearchItem(v, kind))
+    .filter(Boolean)
+    .slice(0, limit);
+}
+
 async function searchWithYtDlp(query, limit, kind = 'song') {
   const safeLimit = Math.min(Math.max(Number(limit) || 18, 1), 36);
   const stdout = await runYtDlp([
@@ -517,6 +555,12 @@ export async function searchTracks(query, limit = 20, { type = 'song', strictOff
   if (!cleanQuery) return [];
   const kind = type === 'podcast' ? 'podcast' : 'song';
   const safeLimit = Math.min(Math.max(Number(limit) || 20, 1), 32);
+
+  // Instant 30-min LRU cache hit
+  const cacheKey = `${kind}:${strictOfficial ? '1' : '0'}:${safeLimit}:${cleanQuery.toLowerCase()}`;
+  const cached = lruGet(searchCache, cacheKey);
+  if (cached?.data) return cached.data;
+
   // Fetch slightly more candidates so official-track filtering stays rich
   const fetchLimit = kind === 'song' && strictOfficial ? Math.min(34, Math.ceil(safeLimit * 1.6)) : safeLimit;
   const searchPrompt =
@@ -524,10 +568,12 @@ export async function searchTracks(query, limit = 20, { type = 'song', strictOff
       ? `${cleanQuery} full podcast episode`
       : cleanQuery;
 
+  // Lightweight Node yt-search first (<1s, zero CPU lock!), then Piped/Invidious, yt-dlp last
   const strategies = [
-    () => searchWithYtDlp(searchPrompt, fetchLimit, kind),
+    () => searchWithYtSearch(searchPrompt, fetchLimit, kind),
     () => searchWithPiped(searchPrompt, fetchLimit, kind),
     () => searchWithInvidious(searchPrompt, fetchLimit, kind),
+    () => searchWithYtDlp(searchPrompt, fetchLimit, kind),
   ];
 
   let lastErr = null;
@@ -544,6 +590,10 @@ export async function searchTracks(query, limit = 20, { type = 'song', strictOff
         for (const t of finalTracks) {
           lruSet(metadataCache, t.id, { ...t, cachedAt: Date.now() });
         }
+        lruSet(searchCache, cacheKey, {
+          data: finalTracks,
+          expiresAt: Date.now() + SEARCH_CACHE_TTL_MS,
+        });
         return finalTracks;
       }
     } catch (err) {

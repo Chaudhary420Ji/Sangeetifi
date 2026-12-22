@@ -243,8 +243,18 @@ app.get('/api/lyrics', async (req, res) => {
 
 async function proxyMediaStream(req, res, resolverFn, { isVideo = false } = {}) {
   const abortController = new AbortController();
+  let activeNodeStream = null;
+  const cleanup = () => {
+    if (!abortController.signal.aborted) abortController.abort();
+    if (activeNodeStream && !activeNodeStream.destroyed) {
+      activeNodeStream.destroy();
+    }
+  };
   req.on('close', () => {
-    if (!res.writableEnded) abortController.abort();
+    if (!res.writableEnded) cleanup();
+  });
+  res.on('close', () => {
+    if (!res.writableEnded) cleanup();
   });
 
   const maxAttempts = isVideo ? 2 : 3;
@@ -261,6 +271,8 @@ async function proxyMediaStream(req, res, resolverFn, { isVideo = false } = {}) 
       break;
     }
 
+    if (abortController.signal.aborted) return;
+
     const upstreamHeaders = {
       'User-Agent':
         resolved.headers?.['User-Agent'] ||
@@ -273,13 +285,16 @@ async function proxyMediaStream(req, res, resolverFn, { isVideo = false } = {}) 
       upstreamHeaders.Range = req.headers.range;
     }
 
+    // Timeout ONLY the initial upstream header handshake so long streams aren't cut off
+    const connectTimer = setTimeout(() => abortController.abort(), 20_000);
     try {
       const upstream = await fetch(resolved.url, {
-        method: 'GET',
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
         headers: upstreamHeaders,
         signal: abortController.signal,
         redirect: 'follow',
       });
+      clearTimeout(connectTimer);
 
       if (!upstream.ok && upstream.status !== 206) {
         lastError = new Error(`Upstream returned HTTP ${upstream.status}`);
@@ -297,6 +312,7 @@ async function proxyMediaStream(req, res, resolverFn, { isVideo = false } = {}) 
       res.setHeader('Content-Type', contentType);
       res.setHeader('Accept-Ranges', acceptRanges);
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       if (!isVideo) {
         if (resolved.codec) res.setHeader('X-Sangeetifi-Codec', resolved.codec);
         if (resolved.bitrate) res.setHeader('X-Sangeetifi-Bitrate', String(resolved.bitrate));
@@ -308,18 +324,24 @@ async function proxyMediaStream(req, res, resolverFn, { isVideo = false } = {}) 
       if (contentLength) res.setHeader('Content-Length', contentLength);
       if (contentRange) res.setHeader('Content-Range', contentRange);
 
-      if (!upstream.body) return res.end();
+      if (req.method === 'HEAD' || !upstream.body) return res.end();
 
-      const nodeStream = Readable.fromWeb(upstream.body);
-      nodeStream.on('error', (err) => {
+      activeNodeStream = Readable.fromWeb(upstream.body);
+      activeNodeStream.on('error', (err) => {
         if (!abortController.signal.aborted && !res.writableEnded) {
           res.destroy(err);
         }
       });
-      nodeStream.pipe(res);
+      res.on('error', () => cleanup());
+      activeNodeStream.pipe(res);
       return;
     } catch (err) {
-      if (abortController.signal.aborted) return;
+      clearTimeout(connectTimer);
+      if (res.writableEnded || res.destroyed) return;
+      if (abortController.signal.aborted) {
+        lastError = new Error('Upstream connection timed out');
+        break;
+      }
       lastError = err;
       skipSources.add(resolved.source);
     }
@@ -334,7 +356,8 @@ async function proxyMediaStream(req, res, resolverFn, { isVideo = false } = {}) 
   }
 }
 
-app.get('/api/stream/:id', async (req, res) => {
+app.all('/api/stream/:id', async (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
   const { id } = req.params;
   if (!isValidVideoId(id)) {
     return res.status(400).json({ error: 'Invalid track ID', code: 'INVALID_ID' });
@@ -353,7 +376,8 @@ app.get('/api/stream/:id', async (req, res) => {
   );
 });
 
-app.get('/api/stream-video/:id', async (req, res) => {
+app.all('/api/stream-video/:id', async (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
   const { id } = req.params;
   if (!isValidVideoId(id)) {
     return res.status(400).json({ error: 'Invalid track ID', code: 'INVALID_ID' });

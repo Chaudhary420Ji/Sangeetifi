@@ -31,6 +31,7 @@ class SangeetifiAudioEngine {
   private currentTrack: Track | null = null;
   private deckTracks: [Track | null, Track | null] = [null, null];
   private retriedFallback = new Set<string>();
+  private playGen = 0;
 
   private quality: AudioQuality = 'auto';
   private volume = 0.88;
@@ -430,12 +431,21 @@ class SangeetifiAudioEngine {
   }
 
   public async playTrack(track: Track, autoPlay = true, startAt = 0): Promise<void> {
+    const gen = ++this.playGen;
+
+    // Immediately stop & abort any previous pending audio stream cleanly
+    const prevDeck = this.decks[this.activeIdx];
+    prevDeck.pause();
+    prevDeck.removeAttribute('src');
+    prevDeck.load();
+    this.cancelCrossfade();
+
     this.ensureAudioGraph();
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
       await this.audioCtx.resume().catch(() => {});
     }
+    if (gen !== this.playGen) return;
 
-    this.cancelCrossfade();
     this.currentTrack = track;
     this.retriedFallback.delete(track.id);
 
@@ -447,7 +457,9 @@ class SangeetifiAudioEngine {
       deck.addEventListener(
         'loadedmetadata',
         () => {
-          deck.currentTime = Math.min(startAt, deck.duration || startAt);
+          if (gen === this.playGen) {
+            deck.currentTime = Math.min(startAt, deck.duration || startAt);
+          }
         },
         { once: true },
       );
@@ -463,6 +475,7 @@ class SangeetifiAudioEngine {
       try {
         await deck.play();
       } catch (err) {
+        if (gen !== this.playGen) return;
         if (err instanceof DOMException && err.name === 'AbortError') return;
         this.callbacks?.onBufferingChange(false);
         this.callbacks?.onPlayStateChange(false);

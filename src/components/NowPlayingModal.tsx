@@ -84,12 +84,33 @@ export const NowPlayingModal: React.FC<NowPlayingModalProps> = ({
   } = usePlayer();
 
   const [dragSeek, setDragSeek] = useState<number | null>(null);
-  const [videoError, setVideoError] = useState(false);
+  const [videoStatus, setVideoStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [videoErrorMsg, setVideoErrorMsg] = useState<string>('');
+  const [videoRetry, setVideoRetry] = useState(0);
   const [sheetOffsetY, setSheetOffsetY] = useState(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const swipeStartYRef = useRef<number | null>(null);
+  const videoTimeoutRef = useRef<number | null>(null);
 
   const isPodcast = currentTrack?.kind === 'podcast';
+
+  const clearVideoTimeout = () => {
+    if (videoTimeoutRef.current !== null) {
+      window.clearTimeout(videoTimeoutRef.current);
+      videoTimeoutRef.current = null;
+    }
+  };
+
+  // Abort & release pending <video> range requests cleanly when leaving video mode or switching tracks
+  const releaseVideoElement = () => {
+    clearVideoTimeout();
+    const vid = videoRef.current;
+    if (vid) {
+      vid.pause();
+      vid.removeAttribute('src');
+      vid.load();
+    }
+  };
 
   useEffect(() => {
     if (!nowPlayingOpen) return;
@@ -100,15 +121,38 @@ export const NowPlayingModal: React.FC<NowPlayingModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [nowPlayingOpen, setNowPlayingOpen]);
 
-  // Reset video error on track change
+  // Reset & clean up video whenever track changes, video mode closes, or modal collapses
   useEffect(() => {
-    setVideoError(false);
-  }, [currentTrack?.id]);
+    setVideoStatus('loading');
+    setVideoErrorMsg('');
+    if (!nowPlayingOpen || mediaMode !== 'video' || isPodcast) {
+      releaseVideoElement();
+      return;
+    }
+    return () => releaseVideoElement();
+  }, [currentTrack?.id, mediaMode, nowPlayingOpen, isPodcast, videoRetry]);
+
+  // Start a generous stall/load timeout while video buffers so the UI never freezes
+  useEffect(() => {
+    if (!nowPlayingOpen || mediaMode !== 'video' || isPodcast || videoStatus !== 'loading') {
+      clearVideoTimeout();
+      return;
+    }
+    videoTimeoutRef.current = window.setTimeout(() => {
+      setVideoStatus('error');
+      setVideoErrorMsg('Video is taking too long to load.');
+      releaseVideoElement();
+      pushToast('Video timed out — tap Retry or continue in Song mode', 'warning');
+    }, 22_000);
+    return () => clearVideoTimeout();
+  }, [nowPlayingOpen, mediaMode, isPodcast, videoStatus, currentTrack?.id, videoRetry, pushToast]);
 
   // Sync <video> seamlessly with the exact audio timestamp when switching Song <-> Video
   useEffect(() => {
     const vid = videoRef.current;
-    if (!nowPlayingOpen || mediaMode !== 'video' || !currentTrack || !vid || isPodcast) return;
+    if (!nowPlayingOpen || mediaMode !== 'video' || !currentTrack || !vid || isPodcast || videoStatus === 'error') {
+      return;
+    }
 
     const targetTime = audioEngine.getCurrentTime();
     const syncTime = () => {
@@ -122,15 +166,14 @@ export const NowPlayingModal: React.FC<NowPlayingModalProps> = ({
     if (vid.readyState >= 1) syncTime();
     else vid.addEventListener('loadedmetadata', syncTime, { once: true });
 
-    // Video is muted visual mirror so Web Audio EQ, crossfade & Bluetooth remain unbroken!
     vid.muted = true;
     vid.playbackRate = playbackRate;
-  }, [nowPlayingOpen, mediaMode, currentTrack?.id, isPlaying, playbackRate, isPodcast]);
+  }, [nowPlayingOpen, mediaMode, currentTrack?.id, isPlaying, playbackRate, isPodcast, videoStatus, videoRetry]);
 
   // Drift-correction while playing Video mode
   useEffect(() => {
     const vid = videoRef.current;
-    if (!nowPlayingOpen || mediaMode !== 'video' || !vid || isPodcast) return;
+    if (!nowPlayingOpen || mediaMode !== 'video' || !vid || isPodcast || videoStatus !== 'ready') return;
     const driftId = window.setInterval(() => {
       const audioT = audioEngine.getCurrentTime();
       if (Math.abs(vid.currentTime - audioT) > 0.8) {
@@ -140,7 +183,7 @@ export const NowPlayingModal: React.FC<NowPlayingModalProps> = ({
       if (!isPlaying && !vid.paused) vid.pause();
     }, 1000);
     return () => window.clearInterval(driftId);
-  }, [nowPlayingOpen, mediaMode, isPlaying, isPodcast]);
+  }, [nowPlayingOpen, mediaMode, isPlaying, isPodcast, videoStatus]);
 
   // Swipe-down gesture on mobile header to collapse sheet
   const onHandleTouchStart = (e: React.TouchEvent) => {
@@ -276,30 +319,73 @@ export const NowPlayingModal: React.FC<NowPlayingModalProps> = ({
           <div className="flex flex-col items-center justify-center gap-4 py-1">
             {mediaMode === 'video' && !isPodcast ? (
               <div className="relative aspect-video w-full max-w-[min(36rem,68dvh)] overflow-hidden rounded-3xl border border-[#FACC15]/25 bg-black shadow-[0_24px_80px_rgba(0,0,0,0.85)]">
-                {videoError ? (
-                  <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
-                    <p className="text-sm font-semibold text-white">Video unavailable for this release</p>
-                    <button
-                      type="button"
-                      onClick={() => setMediaMode('song')}
-                      className="rounded-full bg-[#FACC15] px-4 py-1.5 text-xs font-bold text-[#111113]"
-                    >
-                      Back to Song
-                    </button>
+                {videoStatus === 'error' ? (
+                  <div className="relative flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+                    <img
+                      src={currentTrack.thumbnail}
+                      alt=""
+                      className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-20 blur-md"
+                    />
+                    <p className="relative z-10 text-sm font-semibold text-white">
+                      {videoErrorMsg || 'Video unavailable for this release'}
+                    </p>
+                    <div className="relative z-10 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVideoStatus('loading');
+                          setVideoErrorMsg('');
+                          setVideoRetry((n) => n + 1);
+                        }}
+                        className="rounded-full bg-[#FACC15] px-4 py-1.5 text-xs font-bold text-[#111113] transition hover:bg-[#FFE047]"
+                      >
+                        Retry Video
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMediaMode('song')}
+                        className="rounded-full border border-white/20 bg-[#1A1A1F]/90 px-4 py-1.5 text-xs font-semibold text-white hover:border-[#FACC15]/50"
+                      >
+                        Back to Song
+                      </button>
+                    </div>
                   </div>
                 ) : (
-                  <video
-                    ref={videoRef}
-                    src={getVideoStreamUrl(currentTrack.id)}
-                    poster={currentTrack.thumbnail}
-                    playsInline
-                    muted
-                    className="h-full w-full object-contain"
-                    onError={() => {
-                      setVideoError(true);
-                      pushToast('Switched back to artwork — video unavailable', 'info');
-                    }}
-                  />
+                  <>
+                    <video
+                      key={`${currentTrack.id}-${videoRetry}`}
+                      ref={videoRef}
+                      src={getVideoStreamUrl(currentTrack.id)}
+                      poster={currentTrack.thumbnail}
+                      preload="metadata"
+                      playsInline
+                      muted
+                      className="h-full w-full object-contain"
+                      onCanPlay={() => {
+                        clearVideoTimeout();
+                        setVideoStatus('ready');
+                      }}
+                      onPlaying={() => {
+                        clearVideoTimeout();
+                        setVideoStatus('ready');
+                      }}
+                      onWaiting={() => {
+                        if (videoStatus === 'ready') setVideoStatus('loading');
+                      }}
+                      onError={() => {
+                        clearVideoTimeout();
+                        setVideoStatus('error');
+                        setVideoErrorMsg('Video could not be loaded for this track.');
+                        pushToast('Video unavailable — continuing in audio mode', 'warning');
+                      }}
+                    />
+                    {videoStatus === 'loading' && (
+                      <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/45 backdrop-blur-xs">
+                        <Loader2 className="h-8 w-8 animate-spin text-[#FACC15]" />
+                        <span className="text-xs font-semibold text-white/90">Loading video…</span>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             ) : (

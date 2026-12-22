@@ -136,20 +136,21 @@ export async function prepareTrack(
   videoId: string,
   quality: AudioQuality = 'auto',
   warmChunk = false,
+  signal?: AbortSignal,
 ): Promise<StreamQualityInfo | null> {
   const key = `${videoId}:${quality}`;
   const cached = getCachedStreamQuality(videoId, quality);
   if (cached) return cached;
 
   const existing = prepareInflight.get(key);
-  if (existing) return existing;
+  if (existing && !signal) return existing;
 
   const task = apiGet<{
     ready: boolean;
     codec?: string;
     bitrate?: number | null;
     qualityLabel?: string;
-  }>(`/api/prepare/${encodeURIComponent(videoId)}?quality=${quality}`)
+  }>(`/api/prepare/${encodeURIComponent(videoId)}?quality=${quality}`, signal)
     .then((res) => {
       if (!res?.ready) return null;
       const info: StreamQualityInfo = {
@@ -163,20 +164,20 @@ export async function prepareTrack(
         if (oldest) preparedCache.delete(oldest);
       }
 
-      if (warmChunk) {
-        // Warm first 48KB into browser HTTP range buffer (non-blocking)
+      if (warmChunk && !signal?.aborted) {
         fetch(getStreamUrl(videoId, quality), {
           headers: { Range: 'bytes=0-49151' },
+          signal,
         }).catch(() => {});
       }
       return info;
     })
     .catch(() => null)
     .finally(() => {
-      prepareInflight.delete(key);
+      if (!signal) prepareInflight.delete(key);
     });
 
-  prepareInflight.set(key, task);
+  if (!signal) prepareInflight.set(key, task);
   return task;
 }
 
