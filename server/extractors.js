@@ -1278,77 +1278,243 @@ export async function getHomeFeed() {
 
 // ---------- High-Accuracy Synced Lyrics (LRCLIB) ----------
 
-function cleanTrackTitleForLyrics(title) {
-  return String(title || '')
-    .replace(/\([^)]*(?:official|audio|video|lyric|lyrics|visualizer|hd|4k|remaster|mv|explicit|clean|prod\.?|feat\.?|ft\.?|version)[^)]*\)/gi, '')
-    .replace(/\[[^\]]*(?:official|audio|video|lyric|lyrics|visualizer|hd|4k|remaster|mv|explicit|clean|prod\.?|feat\.?|ft\.?)[^\]]*\]/gi, '')
+const LABEL_CHANNEL_RE =
+  /sonymusic|sony\s*music|t[\s-]?series|zee\s*music|\byrf\b|yash\s*raj|saregama|\btips\b|speed\s*records|vevo$|warner\s*music|universal\s*music|atlantic\s*records|republic\s*records|columbia\s*records|interscope|emi\s*music|eros\s*now|dharma|aditya\s*music|lahari|think\s*music|times\s*music|desi\s*melodies|white\s*hill|humble\s*music|jass\s*records|dm\s*desi|vyrl|\blabel\b|\brecords\b|\bentertainment\b|\bstudios?\b|\bofficial\s*channel\b|\bmusic\s*india\b/i;
+
+const VERSION_SUFFIX_RE =
+  /^(?:official\s*(?:lyric(?:al)?|audio|music\s*video|video|visualizer|release|full\s*song|hd|4k)?|lyric(?:al)?\s*(?:video|song)?|film\s*version|full\s*(?:song|video|audio)|audio\s*song|video\s*song|music\s*video|visualizer|remaster(?:ed)?|explicit|clean|version|hd|4k|hq|mv|ost|theme\s*song|unplugged|acoustic|extended|radio\s*edit|slowed|reverb|from\s+.*)/i;
+
+const LYRICS_STOP_WORDS = new Set(['the', 'a', 'an', 'of', 'in', 'to', 'and', 'for', 'from', 'feat', 'ft']);
+
+function isRecordLabelChannel(channel) {
+  const s = String(channel || '').trim();
+  if (!s || s === 'Unknown Artist') return true;
+  return LABEL_CHANNEL_RE.test(s);
+}
+
+function normalizeMatchText(str) {
+  return String(str || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function tokenizeTitle(str) {
+  const norm = normalizeMatchText(str);
+  if (!norm) return [];
+  const raw = norm.split(' ').filter(Boolean);
+  const meaningful = raw.filter((t) => t.length > 1 && !LYRICS_STOP_WORDS.has(t));
+  return meaningful.length > 0 ? meaningful : raw;
+}
+
+function stripTrackNoise(str) {
+  return String(str || '')
+    .replace(/\([^)]*(?:official|audio|video|lyric|lyrics|lyrical|visualizer|hd|4k|remaster|mv|explicit|clean|prod\.?|feat\.?|ft\.?|version|from\s|film|ost|full\s*song|teaser|promo)[^)]*\)/gi, '')
+    .replace(/\[[^\]]*(?:official|audio|video|lyric|lyrics|lyrical|visualizer|hd|4k|remaster|mv|explicit|clean|prod\.?|feat\.?|ft\.?|version|from\s|film|ost|full\s*song)[^\]]*\]/gi, '')
     .replace(/\s*\|\s*.*$/, '')
-    .replace(/\s+ft\.?.*$/i, '')
-    .replace(/\s+feat\.?.*$/i, '')
+    .replace(/\s+(?:ft\.?|feat\.?|featuring)\s+.*$/i, '')
+    .replace(/\s*[-–—]\s*(?:official|lyric|lyrical|audio|video|film\s*version|full\s*song|full\s*video|visualizer|music\s*video|remaster|hd|4k|mv|unplugged|extended).*$/i, '')
     .replace(/\s{2,}/g, ' ')
     .trim();
 }
 
-export async function fetchSyncedLyrics({ track, artist, duration }) {
-  let rawTitle = String(track || '').trim();
-  let cleanArtist = cleanArtistName(artist);
+function parseLyricsMeta({ track, artist }) {
+  const rawFull = String(track || '').trim();
+  const baseArtist = cleanArtistName(artist);
+  const labelChannel = isRecordLabelChannel(baseArtist);
 
-  // Split "Artist - Song Title" format commonly found on music videos
-  if (rawTitle.includes(' - ')) {
-    const [maybeArtist, ...rest] = rawTitle.split(' - ');
-    if (rest.length > 0 && maybeArtist.length <= 36) {
-      if (!cleanArtist || cleanArtist === 'Unknown Artist' || cleanArtist.toLowerCase().includes('vevo')) {
-        cleanArtist = maybeArtist.trim();
+  // Split by pipe to keep headline & artist-clue tail (e.g. "Brahmāstra | Pritam | Arijit Singh")
+  const pipeParts = rawFull.split(/\s*\|\s*/).map((p) => p.trim()).filter(Boolean);
+  const headline = pipeParts[0] || rawFull;
+  const metaTailNorm = normalizeMatchText(pipeParts.slice(1).join(' '));
+
+  let parsedTitle = headline;
+  let parsedArtist = labelChannel ? '' : baseArtist;
+
+  // Handle "A - B" carefully: Bollywood videos use "Song - Film Version" or "Song - Official Lyric",
+  // whereas Western music videos use "Artist - Song".
+  const dashMatch = headline.split(/\s+[-–—]\s+/);
+  if (dashMatch.length >= 2) {
+    const left = dashMatch[0].trim();
+    const right = dashMatch.slice(1).join(' - ').trim();
+    const rightIsSuffix = VERSION_SUFFIX_RE.test(right) || VERSION_SUFFIX_RE.test(stripTrackNoise(right));
+    const leftIsSuffix = VERSION_SUFFIX_RE.test(left);
+
+    if (rightIsSuffix && !leftIsSuffix) {
+      // e.g. "Kesariya - Film Version" or "Kesariya - Official Lyric"
+      parsedTitle = left;
+    } else if (!rightIsSuffix && left.length <= 36) {
+      // Check if left matches uploader artist name (e.g. "The Weeknd - Blinding Lights")
+      const leftNorm = normalizeMatchText(left);
+      const baseNorm = normalizeMatchText(baseArtist);
+      const leftMatchesUploader =
+        !labelChannel && baseNorm && (baseNorm.includes(leftNorm) || leftNorm.includes(baseNorm));
+
+      if (leftMatchesUploader || labelChannel) {
+        // Only treat left as artist if right looks like a real song title & left isn't the query title
+        if (stripTrackNoise(right).length >= 2 && (leftMatchesUploader || leftNorm.split(' ').length >= 2)) {
+          parsedArtist = parsedArtist || left;
+          parsedTitle = right;
+        }
       }
-      rawTitle = rest.join(' - ').trim();
     }
   }
 
-  const cleanTrack = cleanTrackTitleForLyrics(rawTitle);
-  if (!cleanTrack) return { syncedLyrics: null, plainLyrics: null, source: 'none' };
+  const cleanTrack = stripTrackNoise(parsedTitle) || stripTrackNoise(headline);
+  return {
+    cleanTrack,
+    cleanArtist: isRecordLabelChannel(parsedArtist) ? '' : parsedArtist,
+    metaTailNorm,
+    fullTitleNorm: normalizeMatchText(rawFull),
+    isLabelChannel: labelChannel,
+  };
+}
 
-  const params = new URLSearchParams({ track_name: cleanTrack });
-  if (cleanArtist && cleanArtist !== 'Unknown Artist') params.set('artist_name', cleanArtist);
-  if (Number(duration) > 0) params.set('duration', String(Math.round(Number(duration))));
+function titleSimilarity(target, candidate) {
+  const tNorm = normalizeMatchText(stripTrackNoise(target));
+  const cNorm = normalizeMatchText(stripTrackNoise(candidate));
+  if (!tNorm || !cNorm) return { pass: false, score: 0 };
+  if (tNorm === cNorm) return { pass: true, score: 120 };
 
-  try {
-    const exact = await fetchJson(`https://lrclib.net/api/get?${params.toString()}`, 6500);
-    if (exact && (exact.syncedLyrics || exact.plainLyrics)) {
-      return {
-        syncedLyrics: exact.syncedLyrics || null,
-        plainLyrics: exact.plainLyrics || null,
-        source: 'lrclib-exact',
-      };
+  const tTokens = tokenizeTitle(tNorm);
+  const cTokens = tokenizeTitle(cNorm);
+  if (tTokens.length === 0 || cTokens.length === 0) return { pass: false, score: 0 };
+
+  const cSet = new Set(cTokens);
+  const tSet = new Set(tTokens);
+  let shared = 0;
+  for (const tok of tSet) {
+    if (cSet.has(tok)) shared += 1;
+  }
+
+  const recall = shared / tSet.size;
+  const precision = shared / cSet.size;
+
+  // Strict gate: reject unrelated titles (e.g. "Kesariya" vs "Castle on the Hill")
+  if (tSet.size === 1) {
+    // Single-word song titles (like "Kesariya") must match the candidate word AND not be a huge unrelated sentence
+    const pass = shared === 1 && (cSet.size <= 3 || cNorm.startsWith(tNorm));
+    return { pass, score: pass ? 85 + precision * 25 : 0 };
+  }
+
+  const pass = recall >= 0.75 && precision >= 0.5;
+  return { pass, score: pass ? (recall * 0.65 + precision * 0.35) * 105 : 0 };
+}
+
+function pickBestLyricCandidate(list, { cleanTrack, cleanArtist, metaTailNorm, fullTitleNorm, targetDuration }) {
+  if (!Array.isArray(list) || list.length === 0) return null;
+  const artistNorm = normalizeMatchText(cleanArtist);
+
+  let best = null;
+  let bestScore = -Infinity;
+
+  for (const item of list) {
+    if (!item || (!item.syncedLyrics && !item.plainLyrics)) continue;
+
+    // 1. MANDATORY strict title check
+    const titleCheck = titleSimilarity(cleanTrack, item.trackName || item.name || '');
+    if (!titleCheck.pass) continue;
+
+    let score = titleCheck.score;
+    const candArtistNorm = normalizeMatchText(item.artistName || '');
+
+    // 2. Artist matching (check parsed artist OR singer credits inside Bollywood pipe metadata!)
+    let artistMatched = false;
+    if (artistNorm && candArtistNorm) {
+      if (candArtistNorm === artistNorm) {
+        score += 65;
+        artistMatched = true;
+      } else if (candArtistNorm.includes(artistNorm) || artistNorm.includes(candArtistNorm)) {
+        score += 48;
+        artistMatched = true;
+      } else {
+        score -= 40;
+      }
+    } else if (candArtistNorm && (metaTailNorm || fullTitleNorm)) {
+      const candWords = candArtistNorm.split(' ').filter((w) => w.length >= 3);
+      const matchedCredit =
+        (metaTailNorm && metaTailNorm.includes(candArtistNorm)) ||
+        (candWords.length > 0 &&
+          candWords.filter((w) => metaTailNorm.includes(w) || fullTitleNorm.includes(w)).length >=
+            Math.min(2, candWords.length));
+      if (matchedCredit) {
+        score += 55;
+        artistMatched = true;
+      }
     }
-  } catch {
-    // fallback to fuzzy search
+
+    // 3. Duration check (hard reject >28s mismatch unless title+artist are an exact match)
+    const candDur = Number(item.duration) || 0;
+    if (targetDuration > 30 && candDur > 0) {
+      const diff = Math.abs(candDur - targetDuration);
+      if (diff > 28 && !(titleCheck.score >= 120 && artistMatched)) continue;
+      if (diff <= 4) score += 28;
+      else if (diff <= 10) score += 18;
+      else if (diff <= 20) score += 8;
+      else score -= 12;
+    }
+
+    // Slight preference for time-synced lyrics
+    if (item.syncedLyrics) score += 15;
+
+    // Require strong confidence so wrong lyrics never slip through
+    if (score >= 85 && score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+
+  return best;
+}
+
+export async function fetchSyncedLyrics({ track, artist, duration }) {
+  const meta = parseLyricsMeta({ track, artist });
+  const targetDuration = Number(duration) || 0;
+  if (!meta.cleanTrack || meta.cleanTrack.length < 2) {
+    return { syncedLyrics: null, plainLyrics: null, source: 'none' };
+  }
+
+  // Only attempt /api/get when we have a trustworthy non-label artist
+  if (meta.cleanArtist) {
+    const params = new URLSearchParams({
+      track_name: meta.cleanTrack,
+      artist_name: meta.cleanArtist,
+    });
+    if (targetDuration > 0) params.set('duration', String(Math.round(targetDuration)));
+
+    try {
+      const exact = await fetchJson(`https://lrclib.net/api/get?${params.toString()}`, 6500);
+      const checked = pickBestLyricCandidate([exact], { ...meta, targetDuration });
+      if (checked) {
+        return {
+          syncedLyrics: checked.syncedLyrics || null,
+          plainLyrics: checked.plainLyrics || null,
+          source: 'lrclib-exact',
+        };
+      }
+    } catch {
+      // fall through to verified search
+    }
   }
 
   const queries = [
-    [cleanTrack, cleanArtist !== 'Unknown Artist' ? cleanArtist : ''].filter(Boolean).join(' '),
-    cleanTrack,
-  ];
+    [meta.cleanTrack, meta.cleanArtist].filter(Boolean).join(' '),
+    meta.cleanTrack,
+  ].filter((q, i, arr) => q && arr.indexOf(q) === i);
 
   for (const q of queries) {
     try {
       const list = await fetchJson(`https://lrclib.net/api/search?q=${encodeURIComponent(q)}`, 6500);
-      if (Array.isArray(list) && list.length > 0) {
-        const targetDur = Number(duration) || 0;
-        const withSynced = list.filter((item) => item?.syncedLyrics);
-        const pool = withSynced.length > 0 ? withSynced : list.filter((item) => item?.plainLyrics);
-        if (pool.length > 0) {
-          pool.sort((a, b) => {
-            const da = targetDur > 0 ? Math.abs((Number(a.duration) || 0) - targetDur) : 0;
-            const db = targetDur > 0 ? Math.abs((Number(b.duration) || 0) - targetDur) : 0;
-            return da - db;
-          });
-          const best = pool[0];
-          return {
-            syncedLyrics: best.syncedLyrics || null,
-            plainLyrics: best.plainLyrics || null,
-            source: 'lrclib-search',
-          };
-        }
+      const best = pickBestLyricCandidate(list, { ...meta, targetDuration });
+      if (best) {
+        return {
+          syncedLyrics: best.syncedLyrics || null,
+          plainLyrics: best.plainLyrics || null,
+          source: 'lrclib-verified',
+        };
       }
     } catch {
       // try next query
