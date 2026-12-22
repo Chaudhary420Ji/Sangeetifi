@@ -380,7 +380,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     prepareTrack(currentTrack.id, quality, false, controller.signal).then((info) => {
       if (!cancelled && info) setStreamInfo(info);
     });
-    // Pre-resolve the single next track gently after playback settles (avoids spiking server CPU/RAM)
+    // Pre-resolve the single next track gently after playback settles (avoids competing on low-CPU hosts)
     const nextUp = queue[queueIndex + 1];
     let prefetchTimer: number | undefined;
     if (nextUp && nextUp.id !== currentTrack.id) {
@@ -388,7 +388,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         if (!controller.signal.aborted) {
           prepareTrack(nextUp.id, quality, false, controller.signal);
         }
-      }, 3000);
+      }, 5000);
     }
     return () => {
       cancelled = true;

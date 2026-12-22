@@ -18,6 +18,7 @@ import {
   resolveCookiesPath,
   resolveVideoStream,
   searchTracks,
+  warmExtractorDaemon,
 } from './extractors.js';
 
 const app = express();
@@ -400,8 +401,10 @@ app.use((err, _req, res, _next) => {
 app.listen(PORT, '0.0.0.0', async () => {
   const engine = await detectYtDlp();
   const hasCookies = Boolean(resolveCookiesPath());
+  // Pre-warm the persistent Python yt_dlp daemon so the very first song skips startup latency
+  if (engine) warmExtractorDaemon();
   console.log(`\n  Sangeetifi streaming engine listening on http://localhost:${PORT}`);
-  console.log(`  Primary extractor: ${engine ? 'ready' : 'fallback mode'}`);
+  console.log(`  Primary extractor: ${engine ? 'ready (warm daemon)' : 'fallback mode'}`);
   console.log(`  Auth cookies file: ${hasCookies ? 'detected' : 'none'}`);
   console.log(`  Fallback pool: ${PIPED_INSTANCES.length + INVIDIOUS_INSTANCES.length} nodes\n`);
 });

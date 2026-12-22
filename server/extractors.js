@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import ytSearch from 'yt-search';
+import { extractBundleWithDaemon, warmExtractorDaemon } from './daemon.js';
+
+export { warmExtractorDaemon };
 
 const execFileAsync = promisify(execFile);
 
@@ -472,6 +475,96 @@ function normalizeYtSearchItem(item, kind = 'song') {
   };
 }
 
+function parseDurationText(text) {
+  if (!text || typeof text !== 'string') return 0;
+  const parts = text.trim().split(':').map((n) => Number(n));
+  if (parts.some((n) => !Number.isFinite(n))) return 0;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] || 0;
+}
+
+function parseViewsText(text) {
+  if (!text || typeof text !== 'string') return 0;
+  const digits = text.replace(/[^0-9]/g, '');
+  return digits ? Number(digits) || 0 : 0;
+}
+
+async function searchWithInnertube(query, limit, kind = 'song') {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+  try {
+    const res = await fetch('https://www.youtube.com/youtubei/v1/search?prettyPrint=false', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20250101.00.00',
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+        query,
+        params: 'EgIQAQ%3D%3D', // videos only
+      }),
+    });
+    if (!res.ok) throw new Error(`Innertube HTTP ${res.status}`);
+    const data = await res.json();
+    const sections =
+      data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer
+        ?.contents || [];
+    const results = [];
+    for (const section of sections) {
+      const contents = section?.itemSectionRenderer?.contents || [];
+      for (const c of contents) {
+        const vr = c?.videoRenderer;
+        if (!vr?.videoId || !isValidVideoId(vr.videoId)) continue;
+        const duration = parseDurationText(vr.lengthText?.simpleText);
+        if (duration <= 0) continue; // skip livestreams
+        const title =
+          vr.title?.runs?.map((r) => r.text).join('') || vr.title?.simpleText || 'Untitled';
+        const rawChannel =
+          vr.ownerText?.runs?.[0]?.text || vr.longBylineText?.runs?.[0]?.text || 'Unknown Artist';
+        const badges = Array.isArray(vr.ownerBadges) ? vr.ownerBadges : [];
+        const verified = badges.some((b) =>
+          String(b?.metadataBadgeRenderer?.style || '').includes('VERIFIED'),
+        );
+        const thumbs = Array.isArray(vr.thumbnail?.thumbnails) ? vr.thumbnail.thumbnails : [];
+        const thumbUrl = thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url : undefined;
+        const isOfficial =
+          verified ||
+          /-\s*topic$/i.test(rawChannel) ||
+          /vevo$/i.test(rawChannel) ||
+          /\bofficial\s*(audio|music\s*video|video|release)\b/i.test(title);
+        results.push({
+          id: vr.videoId,
+          title: String(title).trim(),
+          artist: cleanArtistName(rawChannel),
+          channel: String(rawChannel).trim(),
+          duration,
+          thumbnail: bestThumbnail(vr.videoId, thumbUrl),
+          views: parseViewsText(vr.viewCountText?.simpleText),
+          source: 'innertube',
+          kind,
+          isOfficial,
+          ...(kind === 'podcast' ? { showName: cleanArtistName(rawChannel) } : {}),
+        });
+        if (results.length >= limit) return results;
+      }
+    }
+    return results;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function searchWithYtSearch(query, limit, kind = 'song') {
   const res = await ytSearch({ query, hl: 'en', gl: 'US' });
   const videos = Array.isArray(res?.videos) ? res.videos : [];
@@ -568,8 +661,9 @@ export async function searchTracks(query, limit = 20, { type = 'song', strictOff
       ? `${cleanQuery} full podcast episode`
       : cleanQuery;
 
-  // Lightweight Node yt-search first (<1s, zero CPU lock!), then Piped/Invidious, yt-dlp last
+  // Direct Innertube JSON API first (~400-800ms, ~10MB RAM, zero HTML scraping!), then fallbacks
   const strategies = [
+    () => searchWithInnertube(searchPrompt, fetchLimit, kind),
     () => searchWithYtSearch(searchPrompt, fetchLimit, kind),
     () => searchWithPiped(searchPrompt, fetchLimit, kind),
     () => searchWithInvidious(searchPrompt, fetchLimit, kind),
@@ -645,7 +739,81 @@ function pickBestAudioStream(streams, quality = 'auto') {
   return scored[0];
 }
 
+function cacheDaemonBundle(videoId, bundle) {
+  if (!bundle?.ok) return;
+  const expiresAt = Date.now() + STREAM_CACHE_TTL_MS;
+  const rawTrack = bundle.track || {};
+  const normTrack = {
+    id: videoId,
+    title: String(rawTrack.title || 'Untitled').trim(),
+    artist: cleanArtistName(rawTrack.artist || rawTrack.channel),
+    channel: String(rawTrack.channel || '').trim(),
+    duration: Math.max(0, Math.round(Number(rawTrack.duration) || 0)),
+    thumbnail: bestThumbnail(videoId, rawTrack.thumbnail),
+    views: Number(rawTrack.views) || 0,
+    source: 'primary',
+    kind: 'song',
+  };
+  lruSet(metadataCache, videoId, { ...normTrack, cachedAt: Date.now() });
+
+  // Populate ALL 4 audio quality tiers from the single extraction!
+  for (const tier of ['auto', 'ultra', 'high', 'saver']) {
+    const a = bundle.audio?.[tier];
+    if (a?.url) {
+      lruSet(streamCache, `${videoId}:${tier}`, {
+        data: {
+          url: a.url,
+          mimeType: a.mimeType,
+          codec: a.codec,
+          bitrate: a.bitrate || undefined,
+          qualityLabel: formatQualityLabel(a.codec, a.bitrate),
+          contentLength: a.contentLength || undefined,
+          source: 'primary',
+          headers: a.headers || {},
+          track: normTrack,
+        },
+        expiresAt,
+      });
+    }
+  }
+
+  // Also cache 720p video URL so toggling Song -> Video is 0ms instant!
+  if (bundle.video?.url) {
+    lruSet(videoCache, videoId, {
+      data: {
+        url: bundle.video.url,
+        mimeType: bundle.video.mimeType,
+        contentLength: bundle.video.contentLength || undefined,
+        resolution: bundle.video.resolution || '720p',
+        headers: bundle.video.headers || {},
+        source: 'primary-video',
+      },
+      expiresAt,
+    });
+  }
+}
+
+async function resolveBundleWithDaemon(videoId) {
+  const cookiesPath = resolveCookiesPath();
+  const bundle = await withYtDlpLock(() => extractBundleWithDaemon(videoId, cookiesPath, 45_000));
+  if (!bundle) throw new Error('Daemon unavailable');
+  cacheDaemonBundle(videoId, bundle);
+  return bundle;
+}
+
 async function resolveWithYtDlp(videoId, quality) {
+  // Prefer warm persistent daemon (skips Python/module boot & caches audio+video together)
+  try {
+    await resolveBundleWithDaemon(videoId);
+    const cached = lruGet(streamCache, `${videoId}:${quality}`);
+    if (cached?.data) return cached.data;
+  } catch (daemonErr) {
+    const msg = String(daemonErr?.message || '');
+    if (msg.includes('Sign in to confirm') || msg.includes('timed out')) {
+      throw daemonErr;
+    }
+  }
+
   const stdout = await runYtDlp(
     [
       `https://www.youtube.com/watch?v=${videoId}`,
@@ -654,6 +822,8 @@ async function resolveWithYtDlp(videoId, quality) {
       '-J',
       '--no-playlist',
       '--no-check-formats',
+      '--extractor-args',
+      'youtube:skip=translated_subs,hls,dash',
     ],
     45000,
   );
@@ -821,6 +991,15 @@ export async function resolveVideoStream(videoId, { forceRefresh = false } = {})
   }
 
   const task = (async () => {
+    // Try warm persistent daemon first (usually instant hit if audio already played!)
+    try {
+      await resolveBundleWithDaemon(videoId);
+      const hit = lruGet(videoCache, videoId);
+      if (hit?.data) return hit.data;
+    } catch {
+      // fall through to CLI fallback
+    }
+
     // Video mode plays muted alongside the high-fidelity Web Audio deck,
     // so adaptive video-only MP4/WebM (<=720p) gives crisp playback on every track!
     const stdout = await runYtDlp(
@@ -831,6 +1010,8 @@ export async function resolveVideoStream(videoId, { forceRefresh = false } = {})
         '-J',
         '--no-playlist',
         '--no-check-formats',
+        '--extractor-args',
+        'youtube:skip=translated_subs,hls,dash',
       ],
       45000,
     );
